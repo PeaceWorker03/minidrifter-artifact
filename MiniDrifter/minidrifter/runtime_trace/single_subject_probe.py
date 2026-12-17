@@ -68,7 +68,9 @@ HIGH_VALUE_PATH_RE = re.compile(
     r'getMyCardInfo|getUserInfoByUid|cardAmountFlow|getDefaultCardInfo|'
     r'intentionletter|cinema/mobile/info|'
     r'/user/info|/order/list|listMiniIndex|validate-rider-phone|face-verify|'
-    r'getFaceCertify|rider-phone|driverLicense)',
+    r'getFaceCertify|rider-phone|driverLicense|'
+    r'rentUser|/lease-api/|.*/(?:user|customer|tenant|renter|member)s?(?:List|/list)|'
+    r'pageList|pageQuery|queryPage)',
     re.I,
 )
 ID_DRIVER_PATH_RE = re.compile(
@@ -80,7 +82,9 @@ ID_DRIVER_PATH_RE = re.compile(
 CRED_PII_KEY_RE = re.compile(
     r'(idno|nativeidno|decodeno|idcard|idcarpic|driverpic|drivinglicence|'
     r'membername|realname|maskphone|licence|username|userphone|user_name|'
-    r'user_phone|taxpayerid|financecode|vpn)',
+    r'user_phone|taxpayerid|financecode|vpn|'
+    r'certcode|certno|cert_no|idcardno|custname|customername|truename|'
+    r'rightidcardno|entruepersonidcardno|entruepersonname|agentphone|agentn)',
     re.I,
 )
 WRITE_PATH_RE = re.compile(
@@ -184,7 +188,7 @@ OBJECT_ID_FIELDS = frozenset({
     'telephone', 'mobile', 'phoneNo', 'PhoneNo',
 })
 VOLATILE_RESP_KEYS = frozenset({
-    'trace', 'timestamp', 'nonce', 'requestid', 'request_id', 'ts', 'time',
+    'trace', 'timestamp', 'nonce', 'requestid', 'request_id', 'ts', 'time', 't',
     'servertime', 'server_time', 'cost', 'elapsed', 'duration', 'msgid', 'msg_id',
     'operationid', 'operation_id',
 })
@@ -302,6 +306,9 @@ def _scan_sensitive_leak(payload: Any) -> Dict[str, Any]:
                     'username', 'userphone', 'balance', 'wallet', 'vpn', 'financecode',
                     'license', 'store', 'latitude', 'longitude', 'password', 'idcard',
                     'cinemacard', 'linkman', 'contact',
+                    'certcode', 'certno', 'custname', 'customername', 'truename',
+                    'rightidcardno', 'entruepersonidcardno', 'entruepersonname',
+                    'agentphone', 'agentn',
                 )):
                     sens_keys.append(str(leaf))
                 if BALANCE_KEY_RE.search(leaf):
@@ -378,6 +385,189 @@ def _leak_diff(leak0: Dict[str, Any], leak5: Dict[str, Any]) -> Dict[str, Any]:
         'new_license_urls': _new(leak0.get('license_urls') or [], leak5.get('license_urls') or []),
         'new_balance_keys': _new(leak0.get('balance_keys') or [], leak5.get('balance_keys') or []),
         'schema_leak_m5': bool(leak5.get('has_schema_leak')),
+    }
+
+
+def _as_int(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        return int(float(s))
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_list_collection_stats(payload: Any) -> Dict[str, Any]:
+    """Extract pagination / collection dump signals from list-style JSON."""
+    total: Optional[int] = None
+    rows: List[Any] = []
+    total_keys = {
+        'total', 'totalcount', 'total_count', 'count', 'totalnum', 'total_num',
+        'recordcount', 'record_count', 'rowcount', 'row_count',
+    }
+    row_keys = {
+        'rows', 'list', 'records', 'items', 'content', 'result', 'datas', 'dataList',
+        'datalist', 'userlist', 'users', 'customers', 'tenants',
+    }
+
+    def _walk(node: Any, depth: int = 0) -> None:
+        nonlocal total, rows
+        if depth > 6 or node is None:
+            return
+        if isinstance(node, list):
+            if len(node) > len(rows) and (
+                not node or isinstance(node[0], (dict, list))
+            ):
+                rows = node
+            for it in node[:30]:
+                _walk(it, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        for k, v in node.items():
+            kl = str(k).lower()
+            if kl in total_keys or kl.endswith('total') or kl.endswith('count'):
+                n = _as_int(v)
+                if n is not None and (total is None or n > total):
+                    total = n
+            if kl in {x.lower() for x in row_keys} or kl.endswith('list') or kl.endswith('rows'):
+                if isinstance(v, list) and len(v) >= len(rows):
+                    rows = v
+            if isinstance(v, (dict, list)):
+                _walk(v, depth + 1)
+
+    _walk(payload)
+    row_count = len(rows) if isinstance(rows, list) else 0
+    # Distinct identity-ish values inside row objects
+    phones: List[str] = []
+    idcards: List[str] = []
+    cred_keys: List[str] = []
+    if isinstance(rows, list):
+        sample = rows[:40]
+        blob = json.dumps(sample, ensure_ascii=False, default=str)
+        phones = sorted(set(PHONE_RE.findall(blob)))[:16]
+        idcards = sorted(set(IDCARD_RE.findall(blob)))[:8]
+        for it in sample:
+            if not isinstance(it, dict):
+                continue
+            for k in it.keys():
+                if CRED_PII_KEY_RE.search(str(k)):
+                    cred_keys.append(str(k))
+    return {
+        'total': total,
+        'row_count': row_count,
+        'row_phones': phones,
+        'row_id_cards': idcards,
+        'row_cred_keys': sorted(set(cred_keys))[:16],
+        'has_collection': bool(row_count >= 1 or (total is not None and total >= 1)),
+    }
+
+
+def assess_list_overread(
+    *,
+    path: str,
+    campaign: str,
+    payload0: Any,
+    payload5: Any,
+    leak0: Dict[str, Any],
+    leak5: Dict[str, Any],
+    response_delta: bool,
+    leak_diff: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Oracle for authenticated collection overread (list + pagination mass PII).
+
+    Matches vulns like 安居链 rentUser/list: login token required, but list has no
+    data-scope authz and returns plaintext phones/id cards across users, enumerable
+    via pageNum/pageSize.
+    """
+    path_hit = bool(
+        campaign in {'authz_list_overread', 'unauth_list_read'}
+        or re.search(
+            r'(rentUser|rent.?user|/lease-api/|(?:user|customer|tenant|renter|member)s?(?:List|/list)|'
+            r'pageList|pageQuery|queryPage|/m/.+/list|'
+            r'getpagelist|getPageList|availability|entruesell|clf_appchart)',
+            path or '',
+            re.I,
+        )
+    )
+    if not path_hit:
+        return {'hit': False, 'reasons': [], 'stats0': {}, 'stats5': {}}
+
+    # Public catalog / config lists are not this class
+    if re.search(
+        r'(banner|getConf|getModel|world_city|dict(?:ionary)?|/config|/menu|'
+        r'region|province|cityFloor|priceList$)',
+        path or '',
+        re.I,
+    ):
+        return {'hit': False, 'reasons': ['noise_path'], 'stats0': {}, 'stats5': {}}
+
+    stats0 = _extract_list_collection_stats(payload0)
+    stats5 = _extract_list_collection_stats(payload5)
+    reasons: List[str] = []
+
+    def _side_signals(stats: Dict[str, Any], leak: Dict[str, Any]) -> List[str]:
+        out: List[str] = []
+        total = stats.get('total')
+        row_count = int(stats.get('row_count') or 0)
+        phones = list(stats.get('row_phones') or leak.get('phones') or [])
+        idcards = list(stats.get('row_id_cards') or leak.get('id_cards') or [])
+        cred = bool(stats.get('row_cred_keys') or leak.get('has_cred_pii') or leak.get('cred_pii_keys'))
+        has_pii = bool(phones or idcards or cred or leak.get('has_pii'))
+        if total is not None and total >= 50 and has_pii:
+            out.append(f'mass_total:{total}')
+        if total is not None and total >= 20 and (len(phones) >= 2 or len(idcards) >= 1 or cred):
+            out.append(f'elevated_total_with_pii:{total}')
+        if len(phones) >= 3:
+            out.append(f'multi_phone:{len(phones)}')
+        if len(idcards) >= 2:
+            out.append(f'multi_idcard:{len(idcards)}')
+        if row_count >= 5 and (len(phones) >= 2 or len(idcards) >= 1 or cred):
+            out.append(f'page_dump_rows:{row_count}')
+        if row_count >= 2 and len(idcards) >= 1:
+            out.append('idcard_in_list_rows')
+        return out
+
+    reasons.extend(_side_signals(stats0, leak0))
+    reasons.extend(_side_signals(stats5, leak5))
+
+    # Pagination enum: page N vs N+1 both carry PII and change identity set
+    if (
+        response_delta
+        and (leak0.get('has_pii') or stats0.get('row_phones') or stats0.get('row_id_cards'))
+        and (leak5.get('has_pii') or stats5.get('row_phones') or stats5.get('row_id_cards'))
+        and (
+            leak_diff.get('new_phones')
+            or leak_diff.get('new_id_cards')
+            or (leak0.get('phones') or []) != (leak5.get('phones') or [])
+            or (stats0.get('row_phones') or []) != (stats5.get('row_phones') or [])
+        )
+    ):
+        t0 = stats0.get('total')
+        t5 = stats5.get('total')
+        if (
+            (t0 is not None and t0 >= 10)
+            or (t5 is not None and t5 >= 10)
+            or int(stats0.get('row_count') or 0) >= 2
+            or int(stats5.get('row_count') or 0) >= 2
+        ):
+            reasons.append('pagination_pii_shift')
+
+    # Prefer unique reasons
+    uniq: List[str] = []
+    for r in reasons:
+        if r not in uniq:
+            uniq.append(r)
+    return {
+        'hit': bool(uniq),
+        'reasons': uniq[:12],
+        'stats0': stats0,
+        'stats5': stats5,
     }
 
 
@@ -466,9 +656,20 @@ def build_response_evidence(
             )
         )
     )
+    list_overread = assess_list_overread(
+        path=path or '',
+        campaign=campaign or '',
+        payload0=p0,
+        payload5=p5,
+        leak0=leak0,
+        leak5=leak5,
+        response_delta=response_delta,
+        leak_diff=diff,
+    )
+    list_overread_hit = bool(list_overread.get('hit'))
     strong_leak = bool(
         new_sensitive or value_shift_pii or invoice_content_hit or schema_leak_hit or store_infra_hit
-        or partner_pii_hit or phone_enum_hit
+        or partner_pii_hit or phone_enum_hit or list_overread_hit
         or (donor_reflected and response_delta and leak5.get('has_pii'))
         or (
             ID_DRIVER_PATH_RE.search(path or '')
@@ -497,6 +698,8 @@ def build_response_evidence(
         'store_infra_hit': store_infra_hit,
         'partner_pii_hit': partner_pii_hit,
         'phone_enum_hit': phone_enum_hit,
+        'list_overread_hit': list_overread_hit,
+        'list_overread': list_overread,
         'cred_pii_hit': bool(ID_DRIVER_PATH_RE.search(path or '') and leak5.get('has_cred_pii')),
         'leak_m0': leak0,
         'leak_m5': leak5,
@@ -505,6 +708,7 @@ def build_response_evidence(
             response_delta or donor_reflected or new_sensitive or invoice_content_hit
             or leak5.get('has_cred_pii') or schema_leak_hit or store_infra_hit
             or leak5.get('has_balance') or partner_pii_hit or phone_enum_hit
+            or list_overread_hit
             or (
                 campaign == 'oauth_cc_probe'
                 and (leak0.get('has_pii') or leak5.get('has_pii') or strong_leak)
@@ -2335,6 +2539,8 @@ def adjudicate_pair(
         label = 'LikelyCRBD-DataLeak'
     elif accept and drift_applied and evidence.get('phone_enum_hit'):
         label = 'LikelyCRBD-DataLeak'
+    elif accept and drift_applied and evidence.get('list_overread_hit'):
+        label = 'LikelyCRBD-DataLeak'
     elif accept and drift_applied and evidence.get('schema_leak_hit'):
         label = 'LikelyCRBD-DataLeak'
     elif accept and drift_applied and evidence.get('store_infra_hit'):
@@ -2399,6 +2605,27 @@ def adjudicate_pair(
         or (evidence.get('leak_m0') or {}).get('has_pii')
     ) and (m0_ok or accept):
         label = 'LikelyCRBD-DataLeak'
+    # Authenticated list collection overread (pageNum enum / mass PII dump)
+    if (
+        evidence.get('list_overread_hit')
+        and (m0_ok or accept)
+        and (
+            evidence.get('campaign') == 'authz_list_overread'
+            or drift_applied
+            or evidence.get('strong_leak')
+        )
+    ):
+        label = 'LikelyCRBD-DataLeak'
+    # Unauthenticated list dump (合肥住房 class: no user login + client sign / open list)
+    if evidence.get('campaign') == 'unauth_list_read' and (
+        evidence.get('list_overread_hit')
+        or evidence.get('strong_leak')
+        or (evidence.get('leak_m5') or {}).get('has_cred_pii')
+        or (evidence.get('leak_m0') or {}).get('has_cred_pii')
+        or (evidence.get('leak_m5') or {}).get('id_cards')
+        or (evidence.get('leak_m0') or {}).get('id_cards')
+    ) and (m0_ok or accept):
+        label = 'LikelyCRBD-DataLeak'
 
     positive = label in POSITIVE_LABELS
     return {
@@ -2422,16 +2649,19 @@ def adjudicate_pair(
         'store_infra_hit': bool(evidence.get('store_infra_hit')),
         'partner_pii_hit': bool(evidence.get('partner_pii_hit')),
         'phone_enum_hit': bool(evidence.get('phone_enum_hit')),
+        'list_overread_hit': bool(evidence.get('list_overread_hit')),
         'leak_summary': {
             'm5_pii': bool((evidence.get('leak_m5') or {}).get('has_pii')),
             'm5_invoice': bool((evidence.get('leak_m5') or {}).get('has_invoice_content')),
             'm5_schema': bool((evidence.get('leak_m5') or {}).get('has_schema_leak')),
             'm5_private_ip': bool((evidence.get('leak_m5') or {}).get('has_private_ip')),
             'diff': evidence.get('leak_diff') or {},
+            'list_overread_reasons': (evidence.get('list_overread') or {}).get('reasons') or [],
         },
         'legacy_verdict': legacy.get('verdict'),
         'legacy_reasons': legacy.get('reasons') or legacy.get('reason_codes'),
-        'upgrade_requires_tau_B': True,
+        # List overread is confirmable on single subject (own token dumps foreign rows)
+        'upgrade_requires_tau_B': not bool(evidence.get('list_overread_hit')),
     }
 
 
@@ -2792,6 +3022,26 @@ def run_single_subject_project(
         print(f'[ss] oauth material skipped: {type(exc).__name__}: {exc}', flush=True)
         oauth_material = None
 
+    client_sign_material = None
+    try:
+        from minidrifter.runtime_trace.client_sign_material import (
+            discover_client_sign_material,
+        )
+        client_sign_material = discover_client_sign_material(
+            project_dir=project_dir, pack=pack,
+        )
+        if client_sign_material.get('ok'):
+            print(
+                f"[ss] client_sign_material ok source={client_sign_material.get('credential_source')} "
+                f"app_id={(client_sign_material.get('app_id') or '')[:8]}…",
+                flush=True,
+            )
+        else:
+            print('[ss] client_sign_material: none', flush=True)
+    except Exception as exc:
+        print(f'[ss] client_sign material skipped: {type(exc).__name__}: {exc}', flush=True)
+        client_sign_material = None
+
     try:
         from minidrifter.runtime_trace.generic_coverage_campaigns import (
             select_generic_coverage_campaigns,
@@ -2799,6 +3049,7 @@ def run_single_subject_project(
         generic = select_generic_coverage_campaigns(
             crypto=crypto, pack=pack, har_path=har, multiset=multiset, max_targets=24,
             oauth_material=oauth_material,
+            client_sign_material=client_sign_material,
         )
         campaign_targets.extend(generic)
         print(f'[ss] generic_coverage_campaigns={len(generic)}', flush=True)
@@ -2812,7 +3063,7 @@ def run_single_subject_project(
         boost = 0.0
         if camp in {
             'invoice_bytitle_search', 'invoice_content', 'phone_unionid_handoff',
-            'write_unbind',
+            'write_unbind', 'unauth_list_read', 'authz_list_overread', 'oauth_cc_probe',
         }:
             boost = 20.0
         return float(t.get('score') or 0) + boost
@@ -3040,6 +3291,13 @@ def run_single_subject_project(
                     ch = str((oauth_material or {}).get('channel') or '3')
                     m0 = apply_cc_bearer(m0, str(tok), channel=ch)
                     m5 = apply_cc_bearer(m5, str(tok), channel=ch)
+                elif t.get('attach_client_sign') and client_sign_material and client_sign_material.get('ok'):
+                    from minidrifter.runtime_trace.client_sign_material import (
+                        apply_client_sign_headers,
+                    )
+                    m0 = apply_client_sign_headers(m0, client_sign_material, strip_user_auth=True)
+                    m5 = apply_client_sign_headers(m5, client_sign_material, strip_user_auth=True)
+                    auth_stripped = True
                 elif t.get('strip_auth') or t.get('zero_auth'):
                     m0 = strip_auth_from_test_case(m0)
                     m5 = strip_auth_from_test_case(m5)
@@ -3105,7 +3363,9 @@ def run_single_subject_project(
                     or evidence.get('store_infra_hit')
                     or evidence.get('partner_pii_hit')
                     or evidence.get('phone_enum_hit')
+                    or evidence.get('list_overread_hit')
                     or (evidence.get('leak_m5') or {}).get('has_pii')
+                    or (evidence.get('leak_m0') or {}).get('has_pii')
                     or (evidence.get('leak_m5') or {}).get('has_balance')
                 )
             if verdict['positive'] and need_ev and not evidence.get('evidence_ok'):
@@ -3273,6 +3533,7 @@ def run_single_subject_project(
                 or verdict.get('invoice_content_hit')
                 or evidence.get('cred_pii_hit')
                 or evidence.get('schema_leak_hit')
+                or evidence.get('list_overread_hit')
             ) else ''
             enum_bit = ''
             if verdict.get('enum_attempted'):
@@ -3282,6 +3543,10 @@ def run_single_subject_project(
             keys = leak5.get('cred_pii_keys') or []
             if keys:
                 cred_bit = f" cred={','.join(keys[:6])}"
+            list_bit = ''
+            if evidence.get('list_overread_hit'):
+                reasons = ((evidence.get('list_overread') or {}).get('reasons') or [])[:3]
+                list_bit = f" list_overread={','.join(reasons) if reasons else 'hit'}"
             print(
                 f"  [{verdict['label']}]{leak_flag} {kind}{camp} {t.get('method') or 'GET'} {t['path']} "
                 f"{field}:… ({dclass}) "
@@ -3291,6 +3556,7 @@ def run_single_subject_project(
                 f"{' schema' if evidence.get('schema_leak_hit') else ''}"
                 f"{' strip' if auth_stripped else ''}"
                 f"{cred_bit}"
+                f"{list_bit}"
                 f"{enum_bit}",
                 flush=True,
             )
@@ -3322,6 +3588,12 @@ def run_single_subject_project(
         'results': results,
         'passed_detection_gate': hit_rate >= 0.30,
         'target_gate': '30%-40%',
+        'client_sign': {
+            'material_ok': bool(client_sign_material and client_sign_material.get('ok')),
+            'credential_source': (client_sign_material or {}).get('credential_source'),
+            'app_id_prefix': ((client_sign_material or {}).get('app_id') or '')[:8] or None,
+            'dq': (client_sign_material or {}).get('dq'),
+        },
         'oauth_cc': {
             'material_ok': bool(oauth_material and oauth_material.get('ok')),
             'mint_ok': bool(cc_session and cc_session.get('ok')),

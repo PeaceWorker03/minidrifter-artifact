@@ -8,17 +8,21 @@ import unittest
 from pathlib import Path
 
 from minidrifter.runtime_trace.generic_coverage_campaigns import (
+    LIST_OVERREAD_PATH_RE,
     PARTNER_PATH_RE,
+    UNAUTH_LIST_PATH_RE,
     WALLET_PATH_RE,
     ZERO_AUTH_WRITE_PATH_RE,
     build_coverage_families,
     m0_ladder_eligible,
+    select_authz_list_overread_targets,
     select_generic_coverage_campaigns,
     select_order_lookup_targets,
     select_partner_tenant_targets,
     select_phone_enum_targets,
     select_plane_seed_targets,
     select_store_file_export_targets,
+    select_unauth_list_read_targets,
     select_wallet_by_userid_targets,
     select_zero_auth_write_targets,
     strip_auth_from_test_case,
@@ -28,8 +32,10 @@ from minidrifter.runtime_trace.single_subject_probe import (
     HIGH_VALUE_PATH_RE,
     SENSITIVE_RE,
     WRITE_PATH_RE,
+    _extract_list_collection_stats,
     _scan_sensitive_leak,
     adjudicate_pair,
+    assess_list_overread,
     build_response_evidence,
 )
 
@@ -71,9 +77,11 @@ class PathRegexTests(unittest.TestCase):
             '/cinema/retailStoreInfo/getCinemaRetailStoreInfoList',
             '/admin/m/customer/transactions',
             '/user/getUserInfoByUid',
+            '/lease-api/estate/v1/m/rentUser/list',
         ]
         for p in samples:
             self.assertTrue(SENSITIVE_RE.search(p) or HIGH_VALUE_PATH_RE.search(p), p)
+        self.assertTrue(LIST_OVERREAD_PATH_RE.search('/lease-api/estate/v1/m/rentUser/list'))
 
     def test_write_path_covers_consultation(self):
         self.assertTrue(WRITE_PATH_RE.search('/api/v1/Zhiyunorder/offConsultation'))
@@ -182,9 +190,10 @@ class CampaignSelectTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             pack = Path(tmp)
             har = pack / 'a.har'
+            # Same first path segment as the plane seed so host grafting is allowed.
             har.write_text(json.dumps(_har_doc([
                 _entry(
-                    'https://api.example.com/api/v1/user/profile?x=1',
+                    'https://api.example.com/wallet/profile?x=1',
                     query=[('x', '1')],
                     headers={'token': 'abc'},
                 ),
@@ -453,6 +462,325 @@ class OAuthCcCapabilityTests(unittest.TestCase):
         self.assertEqual(tc['headers']['Authorization'], 'Bearer cc-token-1')
         self.assertNotIn('Cookie', tc['headers'])
         self.assertEqual(tc['headers']['Channel'], '3')
+
+
+class UnauthListReadTests(unittest.TestCase):
+    """合肥住房-style unauthenticated pagelist + client sign."""
+
+    def test_path_regex(self):
+        self.assertTrue(UNAUTH_LIST_PATH_RE.search(
+            '/clf_appchart_api/house/availability/getpagelist'
+        ))
+        self.assertTrue(UNAUTH_LIST_PATH_RE.search(
+            '/clf_appchart_api/entrueselllog/getpagelist'
+        ))
+
+    def test_discover_and_sign(self):
+        from minidrifter.runtime_trace.client_sign_material import (
+            discover_client_sign_material,
+            compute_md5_json_upper_sorted_sign,
+            apply_client_sign_headers,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'app.js').write_text(
+                "var APP_ID='9328292f5c8f4cf';\n"
+                "var APP_SECRET='pb+MEdXYq2TdN/nZSJl27UAemKaasS1bFAKESECRET_FOR_TEST_ONLY==';\n"
+                "var DQ='HF';\n"
+                "function getSign(){ return md5(sign) }\n",
+                encoding='utf-8',
+            )
+            mat = discover_client_sign_material(project_dir=root, pack=root / 'OUTPUT')
+            self.assertTrue(mat['ok'])
+            self.assertEqual(mat['app_id'], '9328292f5c8f4cf')
+            self.assertTrue(mat['app_secret'])
+            sig = compute_md5_json_upper_sorted_sign(
+                method='POST',
+                url_path='/clf_appchart_api/house/availability/getpagelist',
+                timestamp='1700000000',
+                ukey='abc',
+                app_id=mat['app_id'],
+                data={'page': 1, 'limit': 20},
+            )
+            self.assertEqual(len(sig), 32)
+            self.assertEqual(sig, sig.upper())
+            tc = apply_client_sign_headers(
+                {
+                    'method': 'POST',
+                    'path': '/clf_appchart_api/house/availability/getpagelist',
+                    'headers': {'Authorization': 'Bearer user', 'token': 'u'},
+                    'body_params': {'page': 1, 'limit': 20},
+                },
+                mat,
+            )
+            self.assertNotIn('Authorization', tc['headers'])
+            self.assertNotIn('token', {k.lower() for k in tc['headers']})
+            self.assertIn('sign', tc['headers'])
+            self.assertEqual(tc['headers']['AppId'], mat['app_id'])
+
+    def test_select_and_adjudicate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp)
+            har = pack / 'a.har'
+            path = '/clf_appchart_api/house/availability/getpagelist'
+            entries = [
+                _entry(
+                    f'https://www.hfzfzlw.com/wechatapiclf{path}',
+                    method='POST',
+                    headers={'Authorization': 'Bearer SHOULD_STRIP'},
+                    body=json.dumps({
+                        'code': 200,
+                        'data': {
+                            'count': 494479,
+                            'list': [
+                                {'rightIdCardNo': '110101199001011234', 'agentPhone': '13800138001'},
+                                {'rightIdCardNo': '110101199001011235', 'agentPhone': '13800138002'},
+                                {'rightIdCardNo': '110101199001011236', 'agentPhone': '13800138003'},
+                            ],
+                        },
+                    }),
+                ),
+            ]
+            # fix entry body as response
+            entries[0]['request']['postData'] = {
+                'mimeType': 'application/json',
+                'text': json.dumps({'page': 1, 'limit': 20}),
+            }
+            har.write_text(json.dumps(_har_doc(entries)), encoding='utf-8')
+            rows = select_unauth_list_read_targets(
+                [(path, {
+                    'request': {
+                        'method': 'POST',
+                        'url': entries[0]['request']['url'],
+                        'path': path,
+                        'query': {},
+                        'headers': {'Authorization': 'Bearer x'},
+                        'body_json': {'page': 1, 'limit': 20},
+                        'body_form': {},
+                    },
+                    'har_index': 1,
+                }, 'har')],
+                {},
+                {},
+                max_targets=4,
+                client_sign_material={'ok': True, 'app_id': 'x', 'app_secret': 'y' * 20},
+            )
+            self.assertTrue(rows)
+            self.assertEqual(rows[0]['campaign'], 'unauth_list_read')
+            self.assertTrue(rows[0].get('strip_auth'))
+            self.assertTrue(rows[0].get('attach_client_sign'))
+            self.assertEqual(rows[0]['field'], 'page')
+
+            p1 = {
+                'code': 200,
+                'data': {
+                    'count': 494479,
+                    'list': [
+                        {'rightIdCardNo': '11010119900101121X', 'agentPhone': '13800138011'},
+                        {'rightIdCardNo': '11010119900101122X', 'agentPhone': '13800138012'},
+                        {'rightIdCardNo': '11010119900101123X', 'agentPhone': '13800138013'},
+                        {'rightIdCardNo': '11010119900101124X', 'agentPhone': '13800138014'},
+                        {'rightIdCardNo': '11010119900101125X', 'agentPhone': '13800138015'},
+                    ],
+                },
+            }
+            p2 = {
+                'code': 200,
+                'data': {
+                    'count': 494479,
+                    'list': [
+                        {'rightIdCardNo': '11010119900101221X', 'agentPhone': '13900139021'},
+                        {'rightIdCardNo': '11010119900101222X', 'agentPhone': '13900139022'},
+                        {'rightIdCardNo': '11010119900101223X', 'agentPhone': '13900139023'},
+                        {'rightIdCardNo': '11010119900101224X', 'agentPhone': '13900139024'},
+                        {'rightIdCardNo': '11010119900101225X', 'agentPhone': '13900139025'},
+                    ],
+                },
+            }
+            evidence = build_response_evidence(
+                {'body_text': json.dumps(p1)},
+                {'body_text': json.dumps(p2)},
+                donor='2',
+                path=path,
+                campaign='unauth_list_read',
+            )
+            evidence['campaign'] = 'unauth_list_read'
+            self.assertTrue(evidence.get('list_overread_hit'))
+            a = {'call_outcome': 'business_success', 'produced_fields': ['list'], 'security_signals': []}
+            v = adjudicate_pair(
+                m0={'path': path, 'headers': {}},
+                m5={'path': path, 'headers': {}},
+                a0=a, a5=a,
+                donor_class='synthetic', field='page', primary='1', donor='2',
+                evidence=evidence,
+            )
+            self.assertEqual(v['label'], 'LikelyCRBD-DataLeak')
+            self.assertTrue(v['positive'])
+
+            fam = build_coverage_families(
+                [{'path': path, 'campaign': 'unauth_list_read'}],
+                [{
+                    'path': path, 'campaign': 'unauth_list_read',
+                    'status': 'ok', 'positive': True, 'label': 'LikelyCRBD-DataLeak',
+                }],
+            )
+            self.assertEqual(fam['unauth_list_read']['status'], 'hit')
+
+
+class AuthzListOverreadTests(unittest.TestCase):
+    """安居链-style authenticated list collection overread."""
+
+    def _anjulian_page(self, page_num: int):
+        # Distinct phones/idcards per page to simulate pagination enum
+        base = page_num * 10
+        rows = []
+        for i in range(5):
+            phone = f'1380013{base + i:04d}'
+            # Valid-looking 18-digit id pattern for regex (checksum ignored)
+            idcard = f'11010119900101{base + i:04d}'[:17] + 'X'
+            rows.append({
+                'custName': f'用户{page_num}_{i}',
+                'mobile': phone,
+                'certCode': idcard,
+            })
+        return {
+            'code': 200,
+            'msg': 'success',
+            'data': {'total': 940123, 'rows': rows},
+        }
+
+    def test_collection_stats_and_oracle(self):
+        p1 = self._anjulian_page(1)
+        p2 = self._anjulian_page(2)
+        st = _extract_list_collection_stats(p1)
+        self.assertEqual(st['total'], 940123)
+        self.assertEqual(st['row_count'], 5)
+        self.assertGreaterEqual(len(st['row_phones']), 3)
+        self.assertTrue(st['row_cred_keys'])
+
+        leak0 = _scan_sensitive_leak(p1)
+        leak5 = _scan_sensitive_leak(p2)
+        from minidrifter.runtime_trace.single_subject_probe import _leak_diff
+        diff = _leak_diff(leak0, leak5)
+        ov = assess_list_overread(
+            path='/lease-api/estate/v1/m/rentUser/list',
+            campaign='authz_list_overread',
+            payload0=p1,
+            payload5=p2,
+            leak0=leak0,
+            leak5=leak5,
+            response_delta=True,
+            leak_diff=diff,
+        )
+        self.assertTrue(ov['hit'])
+        self.assertTrue(any('mass_total' in r or 'multi_phone' in r or 'pagination' in r for r in ov['reasons']))
+
+    def test_noise_path_not_hit(self):
+        payload = {'code': 0, 'data': {'total': 1000, 'list': [{'name': 'x'}]}}
+        leak = _scan_sensitive_leak(payload)
+        ov = assess_list_overread(
+            path='/mini/operation/banner/list',
+            campaign='authz_list_overread',
+            payload0=payload,
+            payload5=payload,
+            leak0=leak,
+            leak5=leak,
+            response_delta=False,
+            leak_diff={},
+        )
+        self.assertFalse(ov['hit'])
+
+    def test_select_rentuser_list_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp)
+            har = pack / 'a.har'
+            entries = [
+                _entry(
+                    'https://lease.example.com/lease-api/estate/v1/m/rentUser/list',
+                    query=[('pageNum', '1'), ('pageSize', '20')],
+                    headers={'Authorization': 'Bearer user-token'},
+                    body=json.dumps(self._anjulian_page(1), ensure_ascii=False),
+                ),
+                _entry(
+                    'https://lease.example.com/lease-api/estate/v1/m/user/info',
+                    headers={'Authorization': 'Bearer user-token'},
+                ),
+            ]
+            har.write_text(json.dumps(_har_doc(entries)), encoding='utf-8')
+            rows = select_authz_list_overread_targets(
+                [
+                    ('/lease-api/estate/v1/m/rentUser/list', {
+                        'request': {
+                            'method': 'GET',
+                            'url': entries[0]['request']['url'],
+                            'path': '/lease-api/estate/v1/m/rentUser/list',
+                            'query': {'pageNum': '1', 'pageSize': '20'},
+                            'headers': {'Authorization': 'Bearer user-token'},
+                            'body_form': {},
+                            'body_json': None,
+                        },
+                        'har_index': 1,
+                    }, 'har'),
+                ],
+                {},
+                {},
+                max_targets=4,
+            )
+            self.assertTrue(rows)
+            self.assertEqual(rows[0]['campaign'], 'authz_list_overread')
+            self.assertEqual(rows[0]['field'], 'pageNum')
+            self.assertEqual(rows[0]['primary'], '1')
+            self.assertEqual(rows[0]['donor'], '2')
+            self.assertFalse(rows[0].get('allow_weak_m0'))
+
+            merged = select_generic_coverage_campaigns(
+                crypto=None, pack=pack, har_path=har, multiset={}, max_targets=20,
+            )
+            camps = {r['campaign'] for r in merged}
+            self.assertIn('authz_list_overread', camps)
+
+    def test_adjudicate_list_overread_dataleak(self):
+        p1 = self._anjulian_page(1)
+        p2 = self._anjulian_page(2)
+        # Use build_response_evidence with fake execution envelopes
+        ex0 = {'body_text': json.dumps(p1, ensure_ascii=False)}
+        ex5 = {'body_text': json.dumps(p2, ensure_ascii=False)}
+        evidence = build_response_evidence(
+            ex0, ex5, donor='2', path='/lease-api/estate/v1/m/rentUser/list',
+            campaign='authz_list_overread',
+        )
+        evidence['campaign'] = 'authz_list_overread'
+        self.assertTrue(evidence.get('list_overread_hit'))
+        self.assertTrue(evidence.get('strong_leak'))
+        self.assertTrue(evidence.get('evidence_ok'))
+
+        a0 = {'call_outcome': 'business_success', 'produced_fields': ['rows'], 'security_signals': []}
+        a5 = {'call_outcome': 'business_success', 'produced_fields': ['rows'], 'security_signals': []}
+        v = adjudicate_pair(
+            m0={'path': '/lease-api/estate/v1/m/rentUser/list', 'headers': {'Authorization': 'Bearer t'}},
+            m5={'path': '/lease-api/estate/v1/m/rentUser/list', 'headers': {'Authorization': 'Bearer t'}},
+            a0=a0, a5=a5,
+            donor_class='synthetic', field='pageNum', primary='1', donor='2',
+            evidence=evidence,
+        )
+        self.assertEqual(v['label'], 'LikelyCRBD-DataLeak')
+        self.assertTrue(v['positive'])
+        self.assertTrue(v.get('list_overread_hit'))
+        self.assertFalse(v.get('upgrade_requires_tau_B'))
+
+    def test_coverage_family_list_overread(self):
+        fam = build_coverage_families(
+            [{'path': '/lease-api/estate/v1/m/rentUser/list', 'campaign': 'authz_list_overread'}],
+            [{
+                'path': '/lease-api/estate/v1/m/rentUser/list',
+                'campaign': 'authz_list_overread',
+                'status': 'ok',
+                'positive': True,
+                'label': 'LikelyCRBD-DataLeak',
+                'list_overread_hit': True,
+            }],
+        )
+        self.assertEqual(fam['authz_list_overread']['status'], 'hit')
 
 
 if __name__ == '__main__':

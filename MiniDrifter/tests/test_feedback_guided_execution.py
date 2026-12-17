@@ -425,6 +425,8 @@ class NodeFeedbackEffectTests(unittest.TestCase):
         }
         ex = ChainExecutor(tmp, feedback_mode='no_workflow')
         ex._session_identity_values = lambda: {'userId': 'AUTH', 'houseId': 'H-OTHER'}
+        # Local mock server: the live safety gate is not the subject of this test.
+        ex.enforce_safety = False
         with patch('minidrifter.runtime_trace.chain_executor._http', side_effect=http):
             result = ex.execute_chain(chain, base_url='https://127.0.0.1', mode='execute')
 

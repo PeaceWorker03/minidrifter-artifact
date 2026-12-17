@@ -1,28 +1,18 @@
 # MiniDrifter
 
-**MiniDrifter** detects **RR-Drift** (resource-reference drift) propagation threats in mini programs. It combines:
+**MiniDrifter** is the first hybrid framework for detecting **RR-Drift**
+(resource-reference drift) propagation threats in mini-programs.
 
-1. **Static analysis** — recover request contracts, build a reference-propagation graph, and find candidate drift chains from sources to sensitive sinks  
-2. **Dynamic validation** — perturb source references and repair failed executions when needed  
+It consists of:
 
-## Runtime Environment
-
-Linux (Ubuntu 24.04 LTS recommended), Python 3.12.5. The evaluation server used 24 CPU cores, 64 GB RAM, and 8 worker processes.
-
-See [RUNTIME_ENVIRONMENT.md](RUNTIME_ENVIRONMENT.md) for details.
+1. a **static drift-oriented taint analyzer** — RCR → RPGraph → risky RR-Drift chains  
+2. a **dynamic perturbation validator** (+ adaptive execution repair)
 
 ## Install
 
 ```bash
-cd MiniDrifter
+cd MiniCrest   # project folder (rename to MiniDrifter when unlocked)
 pip install -e .
-```
-
-Optional JS call-site helper:
-
-```bash
-cd tools/jsparser
-npm install
 ```
 
 ## Analyze
@@ -34,32 +24,21 @@ python -m minidrifter.cli analyze \
   --platform wechat
 ```
 
-Rebuild static artifacts on an existing OUTPUT directory:
+Rebuild RPGraph / RR-Drift chains on an existing pack:
 
 ```bash
 python -m minidrifter.cli paper-static -i /path/to/OUTPUT
 ```
 
-Platform flag: **--platform** (default **wechat**). Allowed values: **wechat**, **alipay**, **baidu**, **tiktok**.
-
-## Main outputs under OUTPUT/
-
-| File | Description |
-|------|-------------|
-| rcr_pack.json | Per-request reference contracts recovered from the mini program |
-| rpgraph.json | Reference propagation graph over API / reference nodes and edges |
-| rrdrift_propagation_chains.json | Candidate RR-Drift chains from drift sources to sensitive sinks |
-| workflows.json | Convenience export of the same chain set |
-| drift_plans.json | Plans used by the dynamic validator to perturb source references |
-
-## Layout
+## Paper artifacts under `OUTPUT/`
 
 ```text
-MiniDrifter/
-├── minidrifter/          # tool source (CLI, static analysis, runtime validation)
-├── tests/
-├── tools/jsparser/       # optional JS call-site scanner
-├── pyproject.toml
-├── RUNTIME_ENVIRONMENT.md
-└── README.md
+request_facts.json
+rcr_pack.json                      # RCR
+rpgraph.json                       # RPGraph = (N, E)
+rrdrift_propagation_chains.json    # candidate source→sink chains
+workflows.json                     # alias of chains
+drift_plans.json                   # perturbation plans for dynamic validation
 ```
+
+See [PAPER_ALIGNMENT.md](PAPER_ALIGNMENT.md).

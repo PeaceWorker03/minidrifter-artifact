@@ -16,6 +16,17 @@ from minidrifter.rpgraph.schema import (
     is_sensitive_ccr,
 )
 
+_HOPS_UNSET = object()
+
+
+def _ablation_max_hops() -> Optional[int]:
+    """Honor the M1 switch unless the caller passes an explicit hop limit."""
+    try:
+        from minidrifter.runtime_trace.ablation_settings import max_backward_hops as _policy
+        return _policy()
+    except Exception:
+        return None
+
 
 def canonicalize_credential(name: str) -> str:
     """Early canonical key for (op, bind_cred) targets."""
@@ -345,7 +356,12 @@ def _valid_continuity_edge(e: Dict[str, Any]) -> bool:
     return True
 
 
-def _backward_slice(target_node_id: str, edges: List[Dict[str, Any]]) -> Tuple[Set[str], List[Dict[str, Any]]]:
+def _backward_slice(
+    target_node_id: str,
+    edges: List[Dict[str, Any]],
+    *,
+    max_hops: int | None = None,
+) -> Tuple[Set[str], List[Dict[str, Any]]]:
     rev_edges: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for e in edges:
         if not _valid_continuity_edge(e):
@@ -354,17 +370,19 @@ def _backward_slice(target_node_id: str, edges: List[Dict[str, Any]]) -> Tuple[S
 
     visited: Set[str] = set()
     selected: List[Dict[str, Any]] = []
-    work = [target_node_id]
+    work = [(target_node_id, 0)]
     while work:
-        node = work.pop()
+        node, depth = work.pop()
         if node in visited:
             continue
         visited.add(node)
+        if max_hops is not None and depth >= max_hops:
+            continue
         for e in rev_edges.get(node) or []:
             selected.append(e)
             src = e["src"]
             if src not in visited:
-                work.append(src)
+                work.append((src, depth + 1))
     return visited, selected
 
 
@@ -422,7 +440,10 @@ def recover_workflows(
     ccrs: List[Dict[str, Any]],
     *,
     max_workflows: int = 120,
+    max_backward_hops: Any = _HOPS_UNSET,
 ) -> Dict[str, Any]:
+    if max_backward_hops is _HOPS_UNSET:
+        max_backward_hops = _ablation_max_hops()
     nodes = graph.get("nodes") or []
     edges = graph.get("edges") or []
     fwd = _adj(edges)
@@ -459,7 +480,7 @@ def recover_workflows(
         if tid not in node_by_id:
             continue
 
-        s_bind, selected_edges = _backward_slice(tid, edges)
+        s_bind, selected_edges = _backward_slice(tid, edges, max_hops=max_backward_hops)
         # Paper §5.2.3: when no upstream continuity edges exist, still keep a
         # target-directed workflow = {target} ∪ auth/init closure under SameScope.
         # Dropping these zeros out sensitive_workflow/drift metrics on wrapper-heavy apps.

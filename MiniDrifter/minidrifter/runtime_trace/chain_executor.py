@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
 import time
@@ -22,6 +23,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from minidrifter.core.utils import write_json
+from minidrifter.runtime_trace.execution_safety import (
+    RequestBudget,
+    evaluate_request,
+)
+from minidrifter.verification.pack_loader import load_safety_policy_pack
 from minidrifter.runtime_trace.feedback_engine import FeedbackEngine
 from minidrifter.runtime_trace.feedback_alts import (
     apply_node_alt,
@@ -51,6 +57,25 @@ _WRITE_PATH_RE = re.compile(
     r'unbind|un-bind|delete|putoff|puton|save|modify|remove|update|edit|create|add',
     re.I,
 )
+
+# Freshness fields rebuilt on probe requests, mirroring R1's discipline: a
+# months-old recording would be refused by any timestamp-validating backend
+# for freshness alone, masking the authorization outcome of the drift test.
+_PROBE_FRESH_FIELDS = frozenset(
+    {'timestamp', 'ts', 'time', 'nonce', 'noncestr', 'requesttime', '_t'})
+
+
+def _rebuild_probe_freshness(params: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(params)
+    now_ms = str(int(time.time() * 1000))
+    now_s = str(int(time.time()))
+    for k in list(out):
+        if k.lower() not in _PROBE_FRESH_FIELDS:
+            continue
+        v = str(out[k])
+        if v.isdigit():
+            out[k] = now_ms if len(v) >= 13 else now_s
+    return out
 _DRIFT_PRIORITY = (
     'userid', 'uid', 'byuserid', 'memberid', 'houseid', 'adduser', 'bindid', 'unionid',
     'titleid', 'title', 'openid', 'phone', 'mobile',
@@ -63,6 +88,21 @@ _CAPTURE_FIELDS = (
 _DRIFT_SKIP = frozenset({
     'token', 'authorization', 'appidentity', 'channelid', 'bycityid',
 })
+
+# 临时句柄与其生成时所依赖的资源标识：资源漂移后句柄失效，必须重放前驱
+_HANDLE_BINDINGS = {
+    'bindid': ('userId',),
+    'ordercode': ('userId', 'orderId'),
+    'checkouttoken': ('orderCode', 'orderId'),
+    'prepayid': ('orderCode', 'orderId'),
+}
+# 句柄在请求里的规范拼写（只用于写回，不改其他参数大小写）
+_HANDLE_CASE = {
+    'bindid': 'BindId',
+    'ordercode': 'orderCode',
+    'checkouttoken': 'checkoutToken',
+    'prepayid': 'prepayId',
+}
 
 # 字段名 canonical 映射（红城等 JSON body 大小写）
 _CANON_FIELD_CASE = {
@@ -79,17 +119,45 @@ _SENSITIVE_KEY_RE = re.compile(
     re.I,
 )
 
-_ssl_ctx = ssl.create_default_context()
-_ssl_ctx.check_hostname = False
-_ssl_ctx.verify_mode = ssl.CERT_NONE
-try:
-    _ssl_ctx.options |= getattr(ssl, 'OP_LEGACY_SERVER_CONNECT', 0x4)
-except Exception:
-    pass
-try:
-    _ssl_ctx.set_ciphers('DEFAULT:@SECLEVEL=0')
-except Exception:
-    pass
+def _insecure_tls_requested() -> bool:
+    """Certificate checks are off only when explicitly asked for."""
+    return str(os.environ.get('MINIDRIFTER_INSECURE_TLS') or '').strip().lower() in {
+        '1', 'true', 'yes', 'on',
+    }
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Verified TLS by default: session material must not go to an impostor.
+
+    ``MINIDRIFTER_INSECURE_TLS=1`` restores the old behaviour for targets whose
+    certificate cannot be validated in an authorized test environment.
+    """
+    ctx = ssl.create_default_context()
+    if not _insecure_tls_requested():
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        ctx.options |= getattr(ssl, 'OP_LEGACY_SERVER_CONNECT', 0x4)
+    except Exception:
+        pass
+    try:
+        ctx.set_ciphers('DEFAULT:@SECLEVEL=0')
+    except Exception:
+        pass
+    return ctx
+
+
+_ssl_ctx = _build_ssl_context()
+
+
+def _safety_policy() -> Dict[str, Any]:
+    try:
+        return load_safety_policy_pack()
+    except Exception:
+        return {}
 
 
 def _utc_now() -> str:
@@ -100,6 +168,19 @@ def _http(url: str, data: Optional[Dict[str, Any]] = None,
           headers: Optional[Dict[str, str]] = None,
           method: Optional[str] = None,
           timeout: int = 15) -> Tuple[int, str, float]:
+    # An offline model, when installed, answers instead of the network.
+    # A model failure must never fall through to a real request.
+    try:
+        from minidrifter.runtime_trace import offline_model
+        model = offline_model.current()
+    except Exception:
+        model = None
+    if model is not None:
+        try:
+            answer = model.serve(url, data, headers, method)
+            return answer.status, answer.body, 1.0
+        except Exception as exc:
+            return 500, json.dumps({'msg': f'offline model error: {type(exc).__name__}'}), 0.0
     h = {"Content-Type": "application/x-www-form-urlencoded"}
     if headers:
         h.update(headers)
@@ -181,10 +262,42 @@ class DriftState:
         self.invalidated: Set[str] = set()         # 已失效的下游凭证
         self.realized_lineage: List[str] = []      # 已实现的漂移谱系 π'
         self.blocked_branches: Set[str] = set()    # B: 被阻塞的分支选择
+        # 临时句柄（BindId / orderCode / checkoutToken ...）→ 生成它的前驱与当时的资源值
+        self.produced: Dict[str, Dict[str, Any]] = {}
 
     def set_drift(self, point: str, value: Any) -> None:
         self.drift_map[point] = value
         self.realized_lineage.append(point)
+        # 绑定到旧资源值的句柄不能继续复用
+        for name in list(self.produced):
+            bound = (self.produced.get(name) or {}).get('bound') or {}
+            for dep, old in bound.items():
+                if str(dep).lower() == str(point).lower() and str(old) != str(value):
+                    self.produced.pop(name, None)
+                    break
+
+    def remember_handle(self, name: str, value: Any, producer: str,
+                        bound: Dict[str, Any]) -> None:
+        if value in (None, ''):
+            return
+        self.produced[_handle_key(name)] = {
+            'value': value,
+            'producer': producer,
+            'bound': dict(bound),
+        }
+
+    def handle(self, name: str) -> Optional[Dict[str, Any]]:
+        return self.produced.get(_handle_key(name))
+
+    def handle_stale(self, name: str) -> bool:
+        item = self.handle(name)
+        if not item:
+            return False
+        for dep, old in (item.get('bound') or {}).items():
+            for point, current in self.drift_map.items():
+                if str(point).lower() == str(dep).lower() and str(old) != str(current):
+                    return True
+        return False
 
     def invalidate_downstream(self, region: Set[str]) -> None:
         """使漂移影响区域的下游凭证失效"""
@@ -193,6 +306,16 @@ class DriftState:
             # 从 realized_lineage 中移除
             if nid in self.realized_lineage:
                 self.realized_lineage.remove(nid)
+
+    def is_blocked(self, branch_choice: str) -> bool:
+        return branch_choice in self.blocked_branches
+
+    def block_branch(self, branch_choice: str) -> None:
+        self.blocked_branches.add(branch_choice)
+
+
+def _handle_key(name: str) -> str:
+    return str(name or '').replace('_', '').replace('-', '').lower()
 
     def is_blocked(self, branch_choice: str) -> bool:
         return branch_choice in self.blocked_branches
@@ -219,6 +342,11 @@ class ChainExecutor:
         self.crypto_cap: Optional[CryptoCapability] = None
         self._global_crypto_pool: Dict[str, Any] = {}
         self._trace_index: Dict[str, Any] = {}
+        self._active_omega: Optional[DriftState] = None
+        self._budget: Optional[RequestBudget] = None
+        # Live execution is gated by default. An authorized environment that
+        # targets a local mock server can turn this off explicitly.
+        self.enforce_safety = True
         self._bcg: Dict[str, Any] = {}
         self._ccrs: List[Dict[str, Any]] = []
         try:
@@ -749,6 +877,10 @@ class ChainExecutor:
 
         sigma = ExecutionState()
         omega = DriftState()
+        self._active_omega = omega
+        self._budget = (RequestBudget.from_policy(_safety_policy())
+                        if self.enforce_safety and getattr(self, 'enforce_budget', True)
+                        else None)
         sigma.variables.update(self.context)
 
         drift_point = chain.get('drift_point')
@@ -794,6 +926,13 @@ class ChainExecutor:
             if ok and not step_result.get('identity_violation'):
                 idx += 1
                 continue
+
+            if step_result.get('safety_blocked'):
+                result['final_status'] = 'safety_stopped'
+                result['error'] = step_result.get('error') or 'safety_block'
+                result['safety_reason'] = step_result.get('safety_reason')
+                result['blocked_at_step'] = step.get('step')
+                break
 
             branch_choice = f"{step.get('node_id')}@{cp['name']}"
             omega.block_branch(branch_choice)
@@ -992,6 +1131,27 @@ class ChainExecutor:
                     )
                 ]
                 return step_result
+
+            gate = evaluate_request(url, path, method) if self.enforce_safety else None
+            if gate is not None and not gate.allowed:
+                step_result['status'] = 'blocked'
+                step_result['safety_blocked'] = True
+                step_result['safety_reason'] = gate.reason
+                step_result['blocked_by'] = gate.blocked_by
+                step_result['recoverable'] = False
+                step_result['error'] = 'safety_block'
+                return step_result
+            budget = getattr(self, '_budget', None) if self.enforce_safety else None
+            if budget is not None:
+                quota = budget.check(url)
+                if not quota.allowed:
+                    step_result['status'] = 'blocked'
+                    step_result['safety_blocked'] = True
+                    step_result['safety_reason'] = quota.reason
+                    step_result['blocked_by'] = quota.blocked_by
+                    step_result['recoverable'] = False
+                    step_result['error'] = 'safety_budget'
+                    return step_result
 
             if method.upper() == 'GET' and not req_spec.get('data'):
                 status, body, elapsed = _http(url, None, headers, 'GET')
@@ -1305,6 +1465,20 @@ class ChainExecutor:
                     if fk:
                         resolved[fk] = drift_value
 
+        # 临时句柄：资源漂移后旧句柄失效，删掉以便 PRE 重放前驱；否则沿用已生成的句柄
+        owned_here = {str(f).lower() for f in (step.get('drift_fields') or [])}
+        for handle in _HANDLE_BINDINGS:
+            if handle in owned_here:
+                continue
+            exists = self._find_key_ci(resolved, handle)
+            if omega.handle_stale(handle):
+                if exists:
+                    resolved.pop(exists, None)
+                continue
+            item = omega.handle(handle)
+            if item and item.get('value') not in (None, ''):
+                resolved[exists or _HANDLE_CASE.get(handle, handle)] = item['value']
+
         return resolved
 
     def _resolve_inputs_with_alternative(self, step: Dict[str, Any],
@@ -1378,6 +1552,10 @@ class ChainExecutor:
                         return True
                     return False
                 if data.get('msg') or data.get('message'):
+                    # 快通等：code=1 且 msg 显式成功（"成功获取…"/"获取成功"）是真成功，
+                    # 不是业务失败；msg 中的成功语义优先于非零 code。
+                    if not re.search(r'未成功|不成功|失败|error|invalid', msg, re.I):
+                        return False
                     return True
                 if any(k in data for k in ('isSuccess', 'IsSuccess')):
                     return True
@@ -1535,6 +1713,28 @@ class ChainExecutor:
             sigma.variables[field] = val
             sigma.variables[f'{node_id}:{field}'] = val
             self._runtime_identity[field] = val
+            self._remember_handle(field, val, str(node_id), sigma)
+
+    def _remember_handle(self, field: str, value: Any, producer: str,
+                         sigma: ExecutionState) -> None:
+        """Bind a temporary handle to the resource values it was minted for."""
+        deps = _HANDLE_BINDINGS.get(str(field).lower())
+        if not deps:
+            return
+        bound: Dict[str, Any] = {}
+        for dep in deps:
+            for key in (dep, dep[:1].upper() + dep[1:]):
+                if sigma.variables.get(key) not in (None, ''):
+                    bound[dep] = sigma.variables[key]
+                    break
+        omega = self._active_omega
+        if omega is not None:
+            for dep in deps:
+                if any(str(k).lower() == dep.lower() for k in omega.drift_map):
+                    for k, v in omega.drift_map.items():
+                        if str(k).lower() == dep.lower():
+                            bound[dep] = v
+            omega.remember_handle(field, value, producer, bound)
 
     def _extract_token_from_response(self, body: str) -> Optional[str]:
         """从认证响应中提取 access_token（支持加密响应自动解密）。"""
@@ -1603,42 +1803,32 @@ class ChainExecutor:
 
     def _donor_values_for_field(self, field: str, orig_key: str, orig_val: Any,
                                 path: str, method: str) -> List[Any]:
+        """Observed identifiers first, then a structure-preserving probe.
+
+        A snowflake id has no synthetic neighbour, so without a pinned sibling
+        this returns nothing. A missing field is filled from observation, not
+        with a placeholder.
+        """
+        from minidrifter.runtime_trace.candidate_policy import (
+            plan_resource_candidates,
+        )
         is_write = bool(_WRITE_PATH_RE.search(path or '')) or (method or '').upper() in ('DELETE', 'PUT', 'PATCH')
-        donors: List[Any] = []
         fl = str(field).lower()
         pinned = list((self._pinned_donors or {}).get(fl) or [])
-        for p in pinned:
-            if p in (None, '') or str(p) == str(orig_val):
-                continue
-            donors.append(str(p) if isinstance(orig_val, str) or orig_val is None else p)
-        if orig_val is None:
-            if fl.endswith('id') or fl in ('userid', 'uid', 'title', 'houseid', 'memberid'):
-                if not donors:
-                    donors.append('1')
-            return donors[:8]
-        if isinstance(orig_val, str) and len(orig_val) >= 32 and not str(orig_val).isdigit():
-            donors.append('f' * 8 + orig_val[8:])
-            return donors[:8]
-        numeric = (isinstance(orig_val, int) or (isinstance(orig_val, str) and str(orig_val).isdigit()))
-        # 雪花 ID（≥15 位）：优先 pinned 兄弟主体，避免无意义 +1「用户不存在」
-        snowflake = numeric and len(str(orig_val)) >= 15
-        if snowflake:
-            if not donors:
-                donors.append(str(int(orig_val) + 7) if isinstance(orig_val, str) else int(orig_val) + 7)
-            return donors[:8]
-        if numeric and not is_write:
-            n = int(orig_val)
-            for d in (1, -1, 2, -2, 3, 10, 20, 50):
-                v = n + d
-                if v > 0:
-                    donors.append(str(v) if isinstance(orig_val, str) else v)
-            return donors[:8]
-        if numeric and is_write:
-            if not donors:
-                donors.append(str(int(orig_val) + 1) if isinstance(orig_val, str) else int(orig_val) + 1)
-            return donors[:8]
-        donors.append(str(orig_val) + '_drift')
-        return donors[:8]
+        pinned = [p for p in pinned if p not in (None, '') and str(p) != str(orig_val)]
+        plan = plan_resource_candidates(
+            field=str(field),
+            original='' if orig_val is None else str(orig_val),
+            tau_b=[p for p in pinned],
+            is_write=is_write,
+        )
+        if plan.refused_reason:
+            return []
+        out = list(plan.candidates[:8])
+        if isinstance(orig_val, str) and len(orig_val) >= 32 and not orig_val.isdigit():
+            # Long non-digit handles keep their width; a probe is still an edit.
+            out = [x for x in out if x != orig_val][:8]
+        return out
 
     def _execute_crbd_drift(self, step: Dict[str, Any], base_url: str,
                             original_inputs: Dict[str, Any],
@@ -1654,13 +1844,17 @@ class ChainExecutor:
         for field in drift_fields:
             orig_key = self._find_key_ci(original_inputs, field)
             orig_val = original_inputs.get(orig_key) if orig_key else None
-            hist = self.feedback.get_endpoint_history(path)
-            for h in hist:
-                for k, v in (h.get('params') or {}).items():
-                    if k.lower() == field.lower() and v != orig_val:
-                        donor_candidates.append((field, orig_key or field, v))
-            for donor in self._donor_values_for_field(field, orig_key or field, orig_val, path, method):
-                donor_candidates.append((field, orig_key or field, donor))
+            from minidrifter.runtime_trace.ablation_settings import current as ablation_current
+            ablation = ablation_current()
+            if ablation is None or ablation.stronger:
+                hist = self.feedback.get_endpoint_history(path)
+                for h in hist:
+                    for k, v in (h.get('params') or {}).items():
+                        if k.lower() == field.lower() and v != orig_val:
+                            donor_candidates.append((field, orig_key or field, v))
+            if ablation is None or ablation.lightweight:
+                for donor in self._donor_values_for_field(field, orig_key or field, orig_val, path, method):
+                    donor_candidates.append((field, orig_key or field, donor))
 
         seen_donors: Set[Tuple[str, Any]] = set()
         donor_values: List[Tuple[str, Optional[str], Any]] = []
@@ -1674,15 +1868,33 @@ class ChainExecutor:
         for field, orig_key, donor in donor_values[:8]:
             drifted = dict(original_inputs)
             drifted[orig_key] = donor
+            # A probe must not be rejected for a stale timestamp: the
+            # recording is months old, so freshness is rebuilt exactly as
+            # R1 rebuilds normal requests. Freshness is orthogonal to the
+            # drift verdict — otherwise the backend answers a freshness
+            # complaint and masks the authorization outcome.
+            drifted = _rebuild_probe_freshness(drifted)
 
             drift_point = step.get('node_id')
-            if drift_point and drift_point not in omega.realized_lineage:
-                omega.set_drift(drift_point, donor)
 
             req_spec = self._build_request(step, base_url, drifted, sigma)
             url = req_spec['url']
             headers = req_spec['headers']
             drift_method = req_spec['method']
+
+            gate = evaluate_request(url, path, drift_method) if self.enforce_safety else None
+            budget = getattr(self, '_budget', None) if self.enforce_safety else None
+            quota = budget.check(url) if budget is not None else None
+            blocked = (gate is not None and not gate.allowed) or (quota is not None and not quota.allowed)
+            if blocked:
+                reason = gate.reason if (gate is not None and not gate.allowed) else quota.reason
+                results.append({
+                    'field': field,
+                    'donor': donor,
+                    'status': 'blocked',
+                    'safety_reason': reason,
+                })
+                break
 
             if drift_method.upper() == 'GET' or (req_spec.get('crypto') and req_spec.get('data') is None):
                 st, bd, el = _http(url, None, headers, drift_method)
@@ -1712,6 +1924,11 @@ class ChainExecutor:
             write_ok = bool(_WRITE_PATH_RE.search(path)) and drift_accepted
             # DataLeak：敏感字段；WriteAccepted：写路径接受；兼容旧 has_data
             seffect_hit = has_sensitive or write_ok or (has_data and not write_ok)
+            # Drift is recorded only after the server accepted the drifted value,
+            # so a rejected request cannot poison the downstream drift table.
+            if drift_accepted and drift_point and drift_point not in omega.realized_lineage:
+                omega.set_drift(drift_point, donor)
+
             results.append({
                 'field': field,
                 'original_value': original_inputs.get(orig_key) if orig_key else original_inputs.get(field),

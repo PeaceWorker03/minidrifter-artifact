@@ -181,7 +181,18 @@ def _drift_source_alts(
     step: Dict[str, Any],
     har_entry: Optional[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """First structure-preserving candidate for the source credential only."""
+    """Observed identifiers first, then one structure-preserving probe.
+
+    The sequence comes from ``candidate_policy``: a real identifier seen for
+    this field is tried before a syntactic edit, a snowflake id gets no
+    synthetic neighbour, and a missing field is left to ``fill_missing_ids``.
+    Later distances are still reached through ``response_guided_alt``.
+    """
+    from minidrifter.runtime_trace.candidate_policy import (
+        plan_resource_candidates,
+        value_class,
+    )
+
     baseline = _baseline_values(step, har_entry)
     alts: List[Dict[str, Any]] = []
     for field in step.get('drift_fields') or []:
@@ -190,22 +201,42 @@ def _drift_source_alts(
             if str(key).lower() == str(field).lower():
                 original = value
                 break
-        if not original:
+        observed: List[str] = []
+        want = str(field).lower().replace('_', '').replace('-', '')
+        for key, value in baseline.items():
+            k = str(key).lower().replace('_', '').replace('-', '')
+            if not k or not value:
+                continue
+            if k.endswith(want) or want.endswith(k):
+                if str(value) != str(original) and str(value) not in observed:
+                    observed.append(str(value))
+        plan = plan_resource_candidates(
+            field=str(field),
+            original=original or '',
+            related_observed=observed,
+        )
+        if plan.refused_reason:
             continue
-        refined, strategy = refine_source_from_feedback(str(field), original, distance=1)
-        if not refined:
+        if not plan.items:
             continue
-        alts.append({
-            'id': f'alt:drift_source:{field}:d1',
-            'kind': 'drift_source',
-            'field': str(field),
-            'original': original,
-            'value': refined,
-            'distance': 1,
-            'strategy': strategy,
-            'source': 'baseline_pattern',
-        })
-        break
+        for item in plan.items:
+            if item.source == 'structure' and item.distance > 1:
+                break
+            alts.append({
+                'id': f'alt:drift_source:{field}:{item.source}:{item.value}',
+                'kind': 'drift_source',
+                'field': str(field),
+                'original': original,
+                'value': item.value,
+                'distance': item.distance,
+                'strategy': (
+                    'structure_preserving_' + value_class(original)
+                    if item.source == 'structure'
+                    else 'observed_identifier'
+                ),
+                'source': item.source,
+                'confirm_eligible': item.confirm_eligible,
+            })
     return alts
 
 
@@ -288,7 +319,14 @@ def response_guided_alt(
     realized = {str(name).lower() for name in (realized_fields or [])}
     owned = [str(f) for f in (step.get('drift_fields') or [])]
 
-    identity = category in {'forbidden', 'auth_required', 'user_not_exist'} or bool(_IDENTITY_HINT.search(body))
+    from minidrifter.runtime_trace.candidate_policy import failure_branch, value_class
+    branch = failure_branch(category, body, False)
+
+    # A missing subject is not a session problem: let the declared sequence continue.
+    if branch == 'advance':
+        return None
+
+    identity = branch == 'restore_session'
     if identity:
         session = session_values or {}
         values: Dict[str, Any] = {}
@@ -302,20 +340,23 @@ def response_guided_alt(
                     values[name] = value
                     break
         if values:
-            return {
+            alt = {
                 'id': 'alt:restore_binding:' + ','.join(values),
                 'kind': 'restore_binding',
                 'values': values,
                 'source': 'ccr_binding',
             }
+            from minidrifter.runtime_trace.ablation_settings import kind_allowed
+            return alt if kind_allowed(alt['kind']) else None
 
-    if _FRESH_HINT.search(body):
+    if branch == 'rebuild_freshness':
         fresh = _rebuild_fresh_alt(step, None, has_crypto=False)
         if fresh and previous and previous.get('kind') == 'drift_source' and previous.get('field'):
             fresh['values'][str(previous['field'])] = previous.get('value')
             fresh['id'] = f"alt:rebuild_fresh:{previous['field']}:d{previous.get('distance')}"
         if fresh:
-            return fresh
+            from minidrifter.runtime_trace.ablation_settings import kind_allowed
+            return fresh if kind_allowed(fresh.get('kind')) else None
 
     # Downstream nodes keep the source perturbation already realized.
     if not owned or all(name.lower() in realized for name in owned):
@@ -337,14 +378,18 @@ def response_guided_alt(
     if not original:
         return None
     distance = int((previous or {}).get('distance') or 0) + 1
-    if distance > _MAX_DRIFT_DISTANCE:
+    from minidrifter.runtime_trace.ablation_settings import max_drift_distance
+    if distance > min(_MAX_DRIFT_DISTANCE, max_drift_distance()):
+        return None
+    if value_class(str(original)) == 'snowflake':
+        # A snowflake id has no synthetic neighbour; only an observed id may be used.
         return None
     refined, strategy = refine_source_from_feedback(
         field, original, category=category, body=body, distance=distance,
     )
     if not refined:
         return None
-    return {
+    alt = {
         'id': f'alt:drift_source:{field}:d{distance}',
         'kind': 'drift_source',
         'field': field,
@@ -354,6 +399,8 @@ def response_guided_alt(
         'strategy': strategy,
         'source': 'response',
     }
+    from minidrifter.runtime_trace.ablation_settings import kind_allowed
+    return alt if kind_allowed(alt['kind']) else None
 
 
 def synthesize_node_alts(
@@ -370,8 +417,9 @@ def synthesize_node_alts(
     seen: Set[str] = set()
 
     def add(alt: Dict[str, Any]) -> None:
+        from minidrifter.runtime_trace.ablation_settings import kind_allowed
         aid = alt.get('id') or ''
-        if not aid or aid in seen:
+        if not aid or aid in seen or not kind_allowed(alt.get('kind')):
             return
         seen.add(aid)
         alts.append(alt)
@@ -603,7 +651,10 @@ def synthesize_workflow_alts(
         nodes = {}
 
     def add(alt: Dict[str, Any]) -> None:
+        from minidrifter.runtime_trace.ablation_settings import kind_allowed
         aid = alt.get('id') or ''
+        if not kind_allowed(alt.get('kind')):
+            return
         step = alt.get('step') or alt.get('prefix_step') or {}
         kind = alt.get('kind')
         sig = (
