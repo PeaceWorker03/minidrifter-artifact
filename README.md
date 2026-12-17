@@ -1,3 +1,12 @@
+<p align="center">
+  <img src="ablation/page-1.png" alt="Ablation study, page 1" width="100%"/>
+</p>
+<p align="center">
+  <img src="ablation/page-2.png" alt="Ablation study, page 2" width="100%"/>
+</p>
+
+---
+
 # MiniDrifter: Detecting Propagation Threats of Resource-Reference Drift in Mini Programs
 
 ## Abstract
