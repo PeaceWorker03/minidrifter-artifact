@@ -6,7 +6,7 @@ Mini programs are widely deployed in super-app ecosystems, where business functi
 
 Detecting such RR-Drift propagation threats is challenging due to complex propagation dependency and highly constrained nature of drift values. This work presents the first systematic study of RR-Drift propagation threats in mini programs. We formalize this novel threat and propose a hybrid detection framework, *MiniDrifter*, that combines static backward reference taint analysis with dynamic perturbation validation. MiniDrifter recovers candidate propagation chains, perturbs drift-capable source references, and validates whether the propagated drift can reach real sensitive sinks.
 
-Evaluation on an annotated benchmark confirms the high effectiveness of MiniDrifter, which substantially outperforms state-of-the-art baselines. At scale, MiniDrifter detects over 31k RR-Drift propagation threats in more than 41k real-world mini-programs, demonstrating the prevalence of such threats in practice. Among them, 11 representative threats have been formally acknowledged by official vulnerability-reporting platforms such as CNVD and Butian. Additional cross-platform experiments show that such threats persist widely across major super-app platforms, and that MiniDrifter transfers effectively after lightweight platform-aware adaptation.
+Evaluation on an annotated benchmark confirms the high effectiveness of MiniDrifter, which substantially outperforms state-of-the-art baselines. At scale, MiniDrifter detects over 31k RR-Drift propagation threats in more than 41k real-world mini-programs, demonstrating the prevalence of such threats in practice. Among them, 55 threats have been formally acknowledged by CNVD, in addition to acknowledgments from Butian and Vulbox. Additional cross-platform experiments show that such threats persist widely across major super-app platforms, and that MiniDrifter transfers effectively after lightweight platform-aware adaptation.
 
 ---
 
@@ -213,7 +213,7 @@ See [`Data/README.md`](Data/README.md) for folder-level descriptions.
 | `Data/CrossPlatformTransfer/` | RQ4: matching, manual reconfirmation, detection |
 | `Data/Proof of Concept/` | Representative PoC materials **and received vulnerability acknowledgments** (CNVD / Butian QTVA / Vulbox certificate screenshots) |
 
-Acknowledgment IDs currently included under `Data/Proof of Concept/` include CNVD-2026-25520, CNVD-2026-32955, CNVD-2026-36635, CNVD-2026-36806, CNVD-2026-36815, CNVD-2026-36844, CNVD-2026-36915, QTVA-2026-10738721, QTVA-2026-10766072, QTVA-2026-10766087, and vulbox-2026-03573200.
+Acknowledgment certificates under `Data/Proof of Concept/` comprise 55 CNVD certificates, together with QTVA-2026-10738721, QTVA-2026-10766072, QTVA-2026-10766087, and vulbox-2026-03573200.
 
 RQ1 unpacked sources (`419mintesapp_source.zip`, ~1.4 GB) are **not** stored in git; download from:
 
